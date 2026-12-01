@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# pve-rolling-upgrade.sh
+# pve-rolling-upgrade-reviewed5.sh
 #
 # Rolling Proxmox VE upgrade helper.
 #
@@ -60,6 +60,25 @@
 #       so a zero-change simulation means there is nothing to install); it now
 #       just logs and returns.
 #
+# Changes in reviewed5 (2026-12-01):
+#   Cosmetic output only; no change to upgrade logic, safety gates, exit
+#   codes, or CLI. Terminal output is now color-coded (blue = informational,
+#   green = success, yellow = warning, red = error) and long steps show a
+#   rotating \ | - / spinner with an elapsed counter instead of raw command
+#   output. Specifically:
+#   - log/success/warn/error helpers wrap the same message text in color.
+#     Colors are emitted only when stdout is a terminal (detected before the
+#     tee redirect), so redirected/cron runs stay plain. Colors pass through
+#     tee into the log file; view the log with `less -R`.
+#   - apt-get update and the dist-upgrade run under run_with_spinner: their
+#     output is captured and suppressed while the spinner animates on
+#     /dev/tty (so spinner frames never enter the log). On failure the
+#     captured output is printed and the exit code is returned unchanged, so
+#     set -e aborts exactly as before.
+#   - The polling waits (evacuation, reboot return, quorum, LRM, Ceph
+#     recovery, and the reboot down-wait) show the same spinner.
+#   - cleanup() stops any spinner before closing the tee pipe.
+#
 # Changes in reviewed4 (2026-10-17):
 #   S2. The survivor health gate now also runs in dry-run mode (advisory,
 #       warnings only) instead of apply mode only. Rationale: the gate is
@@ -95,10 +114,10 @@
 # Ceph health.
 #
 # Usage:
-#   ./pve-rolling-upgrade.sh              # dry run (default)
-#   ./pve-rolling-upgrade.sh --apply      # perform upgrades (asks YES)
-#   ./pve-rolling-upgrade.sh --apply --no-reboot
-#   ./pve-rolling-upgrade.sh --apply -y   # skip confirmation (careful!)
+#   ./pve-rolling-upgrade-reviewed5.sh              # dry run (default)
+#   ./pve-rolling-upgrade-reviewed5.sh --apply      # perform upgrades (asks YES)
+#   ./pve-rolling-upgrade-reviewed5.sh --apply --no-reboot
+#   ./pve-rolling-upgrade-reviewed5.sh --apply -y   # skip confirmation (careful!)
 #
 # Setup:
 #   ssh-keyscan pve1 pve2 pve3 > ~/.ssh/known_hosts_pve
@@ -145,10 +164,37 @@ CEPH_NOOUT_SET=0       # noout was introduced by this script and still needs rem
 CEPH_NOOUT_NODE=""
 QUORUM_MSG=""
 TEE_PID=""
+SPIN_PID=""
+
+# --- terminal colors and spinner (reviewed5, cosmetic only) ---
+# Colors and the progress spinner only make sense on an interactive terminal.
+# Detect that now, before stdout is redirected through tee further below
+# (after that redirect stdout is a pipe and `-t 1` would always be false).
+# When output is not a terminal (redirected to a file, run from cron, etc.)
+# colors and the spinner disable themselves and output is plain text.
+USE_COLOR=0
+USE_SPINNER=0
+if [[ -t 1 ]]; then
+    USE_COLOR=1
+    USE_SPINNER=1
+fi
+if (( USE_COLOR )); then
+    C_BLUE=$'\033[34m'
+    C_GREEN=$'\033[32m'
+    C_RED=$'\033[31m'
+    C_YELLOW=$'\033[33m'
+    C_RESET=$'\033[0m'
+else
+    C_BLUE=''
+    C_GREEN=''
+    C_RED=''
+    C_YELLOW=''
+    C_RESET=''
+fi
 
 usage() {
     cat <<'USAGE'
-Usage: pve-rolling-upgrade.sh [--apply] [--no-reboot] [-y|--yes] [--help]
+Usage: pve-rolling-upgrade-reviewed5.sh [--apply] [--no-reboot] [-y|--yes] [--help]
 
   (default)     Read-only preflight and APT simulation; do not change systems.
   --apply       Run apt-get update/dist-upgrade and perform planned reboots.
@@ -184,8 +230,78 @@ LOG_FILE="${LOG_DIR}/${TIMESTAMP}-upgrade-run.log"
 exec > >(tee -i "$LOG_FILE") 2>&1
 TEE_PID=$!
 
-log() { printf '[%s] %s\n' "$(date +'%Y-%m-%d %H:%M:%S')" "$*"; }
-die() { log "ERROR: $*"; exit 1; }
+# Color-coded logging (reviewed5). Message text is unchanged from earlier
+# versions; only the color differs. Blue = informational, green = success,
+# yellow = warning, red = error. Colors go through the tee below, so the log
+# file carries the same codes (view it with `less -R`); the message text
+# itself stays intact and greppable. The spinner writes only to /dev/tty, so
+# its transient frames never enter the log.
+log()     { printf '%s[%s] %s%s\n' "$C_BLUE"   "$(date +'%Y-%m-%d %H:%M:%S')" "$*" "$C_RESET"; }
+success() { printf '%s[%s] %s%s\n' "$C_GREEN"  "$(date +'%Y-%m-%d %H:%M:%S')" "$*" "$C_RESET"; }
+warn()    { printf '%s[%s] %s%s\n' "$C_YELLOW" "$(date +'%Y-%m-%d %H:%M:%S')" "$*" "$C_RESET"; }
+error()   { printf '%s[%s] %s%s\n' "$C_RED"    "$(date +'%Y-%m-%d %H:%M:%S')" "$*" "$C_RESET"; }
+die() { error "ERROR: $*"; exit 1; }
+
+# start_spinner <label>: animate a rotating \ | - / indicator with an elapsed
+# counter on the terminal while a long step runs. The animation runs in a
+# background subshell writing only to /dev/tty; the real work stays in the
+# foreground, so exit codes and signal handling are unaffected. No-op when
+# output is not a terminal.
+start_spinner() {
+    (( USE_SPINNER )) || return 0
+    local label="$1"
+    (
+        frames=('\' '|' '-' '/')
+        i=0
+        ticks=0
+        while :; do
+            printf '\r%s%s %s (%ds)%s' "$C_BLUE" "$label" "${frames[i]}" "$(( ticks / 4 ))" "$C_RESET" 2>/dev/null >/dev/tty
+            i=$(( (i + 1) % 4 ))
+            ticks=$(( ticks + 1 ))
+            sleep 0.25
+        done
+    ) &
+    SPIN_PID=$!
+}
+
+# stop_spinner: stop the animation (if any) and clear its line. Safe to call
+# when no spinner is running. cleanup() also calls this so an interrupted run
+# never leaves a spinner printing to the terminal.
+stop_spinner() {
+    [[ -n "$SPIN_PID" ]] || return 0
+    kill "$SPIN_PID" 2>/dev/null || true
+    wait "$SPIN_PID" 2>/dev/null || true
+    SPIN_PID=""
+    printf '\r%*s\r' 70 '' 2>/dev/null >/dev/tty
+}
+
+# run_with_spinner <label> <command...>: run a command with its output
+# captured (suppressed from the screen) while the spinner shows it is
+# working. On failure the captured output is printed so the reason is not
+# lost, and the command's exit code is returned unchanged (so set -e and the
+# caller's error handling behave exactly as if the command ran directly).
+run_with_spinner() {
+    local label="$1"; shift
+    local logfile rc=0
+    logfile="$(mktemp "${TMPDIR:-/tmp}/pve-upgrade-spinner.XXXXXX" 2>/dev/null)" || logfile=""
+    if [[ -z "$logfile" ]]; then
+        # Could not create a capture file; run the command directly (output
+        # shown) rather than fail a step the plain script would have run.
+        "$@" || rc=$?
+        return "$rc"
+    fi
+    start_spinner "$label"
+    "$@" >"$logfile" 2>&1 || rc=$?
+    stop_spinner
+    if (( rc != 0 )); then
+        error "${label} failed (exit ${rc}). Captured output:"
+        cat "$logfile"
+        rm -f "$logfile"
+        return "$rc"
+    fi
+    rm -f "$logfile"
+    return 0
+}
 
 # Space-joined node list (IFS is newline/tab, so "${NODES[*]}" would not be).
 nodes_str() { local IFS=' '; printf '%s' "${NODES[*]}"; }
@@ -199,12 +315,15 @@ log "Acquired lock: $LOCK_FILE"
 
 cleanup() {
     local rc=$?
+    # Stop any spinner first: its subshell holds a copy of the tee pipe, and
+    # tee only sees EOF once every copy is closed.
+    stop_spinner
     # Deliberately do not clear noout automatically after an abnormal exit:
     # Ceph may be degraded or the reboot may have failed. Leaving noout set is
     # safer than changing cluster-wide OSD behavior without checking health.
     if (( CEPH_NOOUT_SET )); then
-        log "WARNING: this run introduced Ceph noout (via ${CEPH_NOOUT_NODE:-unknown node}) and exited before clearing it."
-        log "Inspect Ceph health first; when safe, clear it manually with: ceph osd unset noout"
+        warn "WARNING: this run introduced Ceph noout (via ${CEPH_NOOUT_NODE:-unknown node}) and exited before clearing it."
+        warn "Inspect Ceph health first; when safe, clear it manually with: ceph osd unset noout"
     fi
     # Close our stdout/stderr so tee sees EOF, then let it finish writing the log.
     if [[ -n "${TEE_PID:-}" ]]; then
@@ -239,11 +358,13 @@ ssh_is_up() { ssh "${SSH_OPTS[@]}" "${SSH_USER}@$1" 'true' >/dev/null 2>&1; }
 wait_for() {
     local timeout="$1" interval="$2"; shift 2
     local elapsed=0
+    start_spinner "Waiting"
     until "$@" >/dev/null 2>&1; do
-        if (( elapsed >= timeout )); then return 1; fi
+        if (( elapsed >= timeout )); then stop_spinner; return 1; fi
         sleep "$interval"
         elapsed=$((elapsed + interval))
     done
+    stop_spinner
     return 0
 }
 
@@ -295,7 +416,7 @@ quorum_status() {
 
 check_quorum() {
     quorum_status "$1" || die "$QUORUM_MSG"
-    log "$QUORUM_MSG"
+    success "$QUORUM_MSG"
 }
 
 check_pve_version() {
@@ -338,7 +459,7 @@ check_running_guests_are_ha_managed() {
     while IFS= read -r sid; do
         [[ -n "$sid" ]] || continue
         if ! ha_sid_protected "$config" "$sid"; then
-            log "UNPROTECTED: running guest ${sid} on ${node} is not HA-protected (unmanaged, or HA state is not started)."; bad=1
+            error "UNPROTECTED: running guest ${sid} on ${node} is not HA-protected (unmanaged, or HA state is not started)."; bad=1
         fi
     done <<< "$guests"
     (( bad == 0 )) || die "Running guests are not all HA-protected on ${node}; refusing to proceed."
@@ -357,7 +478,7 @@ check_backups() {
         if [[ "$MODE" == "apply" ]]; then
             die "A vzdump backup appears to be running on ${node}; refusing to start the rolling upgrade mid-backup."
         fi
-        log "WARNING (dry run): a vzdump backup appears to be running on ${node}; an --apply run would refuse to start."
+        warn "WARNING (dry run): a vzdump backup appears to be running on ${node}; an --apply run would refuse to start."
     fi
 }
 
@@ -402,7 +523,7 @@ require_ceph_healthy_baseline() {
     local node="$1" noout_pre="$2" health
     health="$(ceph_health_line "$node")" || die "Unable to read Ceph health from ${node}."
     if ceph_health_acceptable "$node" "$noout_pre"; then
-        log "Ceph baseline OK on ${node}: ${health}"
+        success "Ceph baseline OK on ${node}: ${health}"
         return 0
     fi
     die "Ceph baseline is ${health:-unknown} (checked via ${node}); expected HEALTH_OK$( (( noout_pre )) && echo ' (or only the pre-existing noout warning)')."
@@ -463,7 +584,7 @@ check_survivor_health() {
     if (( dry )); then
         log "Survivor health advisory check done for ${node} (dry run; any warnings above would abort an --apply run)."
     else
-        log "Survivor health OK for reboot of ${node}."
+        success "Survivor health OK for reboot of ${node}."
     fi
 }
 
@@ -477,7 +598,7 @@ check_survivor_health() {
 gate_problem() {
     local dry="$1" node="$2"; shift 2
     if (( dry )); then
-        log "WARNING (dry run): $* (an --apply run would abort here instead of rebooting ${node})."
+        warn "WARNING (dry run): $* (an --apply run would abort here instead of rebooting ${node})."
         return 0
     fi
     die "$* Refusing to reboot ${node}."
@@ -511,13 +632,15 @@ wait_for_reboot() {
     local node="$1" old_boot_id="$2"
     local elapsed=0 down_seen=0 new_boot_id=""
     log "Waiting up to ${DOWN_TIMEOUT}s for ${node} to stop answering SSH..."
+    start_spinner "Waiting for ${node} to go down"
     while (( elapsed < DOWN_TIMEOUT )); do
         if ssh_is_up "$node"; then
             # If the outage was too short to observe, a changed boot ID still
             # proves the reboot happened.
             new_boot_id="$(node_ssh "$node" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
             if [[ -n "$new_boot_id" && "$new_boot_id" != "$old_boot_id" ]]; then
-                log "${node} reboot verified (boot ID changed; outage was too brief to observe)."
+                stop_spinner
+                success "${node} reboot verified (boot ID changed; outage was too brief to observe)."
                 return 0
             fi
         else
@@ -525,12 +648,13 @@ wait_for_reboot() {
         fi
         sleep 5; elapsed=$((elapsed + 5))
     done
+    stop_spinner
     (( down_seen )) || die "${node} never became unreachable and its boot ID did not change. Not treating this as a reboot."
     log "SSH down for ${node}; waiting up to ${SSH_UP_TIMEOUT}s for return..."
     wait_for "$SSH_UP_TIMEOUT" 10 ssh_is_up "$node" || die "${node} did not return over SSH."
     new_boot_id="$(node_ssh "$node" 'cat /proc/sys/kernel/random/boot_id')" || die "SSH returned on ${node}, but boot ID unreadable."
     [[ -n "$new_boot_id" && "$new_boot_id" != "$old_boot_id" ]] || die "${node} SSH returned but boot ID did not change."
-    log "${node} reboot verified (boot ID changed)."
+    success "${node} reboot verified (boot ID changed)."
 }
 
 # Any package install/upgrade/removal goes through HA maintenance and a reboot;
@@ -560,7 +684,8 @@ run_node() {
 
     if [[ "$MODE" == "apply" ]]; then
         log "Refreshing APT package lists on ${node}..."
-        node_ssh "$node" 'apt-get update'
+        run_with_spinner "Refreshing APT package lists on ${node}" node_ssh "$node" 'apt-get update'
+        success "APT package lists refreshed on ${node}."
     else
         log "DRY RUN: skipping apt-get update; simulation uses cached lists."
     fi
@@ -587,7 +712,7 @@ run_node() {
             if [[ "$MODE" == "apply" ]]; then
                 die "${node} has package changes that this safety policy routes through a reboot, but --no-reboot was specified. No packages were installed on this node (apt-get update was already run)."
             fi
-            log "WARNING (dry run): ${node} needs a reboot but --no-reboot is set; an --apply run would abort here."
+            warn "WARNING (dry run): ${node} needs a reboot but --no-reboot is set; an --apply run would abort here."
         fi
 
         # Read-only preflight checks (also run in dry-run mode).
@@ -637,7 +762,7 @@ run_node() {
     if (( reboot_candidate == 0 )); then
         # Unreachable in practice: any Inst/Remv line sets reboot_candidate=1
         # above, so a zero-change simulation means there is nothing to install.
-        log "No package changes on ${node}; nothing to install."
+        success "No package changes on ${node}; nothing to install."
         return
     fi
 
@@ -649,7 +774,7 @@ run_node() {
 
     log "Waiting up to ${EVAC_TIMEOUT}s for HA evacuation of ${node}..."
     wait_for "$EVAC_TIMEOUT" "$POLL_INTERVAL" node_evacuated "$node" || die "HA evacuation timed out for ${node}. Left in maintenance mode."
-    log "HA evacuation verified for ${node}."
+    success "HA evacuation verified for ${node}."
 
     if (( use_ceph )); then
         if (( noout_pre )); then
@@ -673,7 +798,8 @@ run_node() {
     check_survivor_health "$node" 0
 
     log "Applying dist-upgrade on ${node}..."
-    remote_dist_upgrade "$node"
+    run_with_spinner "Applying dist-upgrade on ${node}" remote_dist_upgrade "$node"
+    success "dist-upgrade completed on ${node}."
 
     log "Scheduling reboot on ${node}..."
     node_ssh "$node" "shutdown -r +1 'PVE rolling upgrade'"
@@ -686,7 +812,7 @@ run_node() {
     # sshd returns before corosync/pmxcfs rejoin; retry rather than fail fast.
     log "Waiting up to ${QUORUM_TIMEOUT}s for ${node} to rejoin with full membership..."
     wait_for "$QUORUM_TIMEOUT" 10 quorum_status "$node" || die "Cluster did not return to full membership after reboot of ${node}: ${QUORUM_MSG}"
-    log "$QUORUM_MSG"
+    success "$QUORUM_MSG"
 
     log "Waiting up to ${LRM_TIMEOUT}s for pve-ha-lrm on ${node}..."
     wait_for "$LRM_TIMEOUT" 10 node_ssh "$node" 'systemctl is-active --quiet pve-ha-lrm' || die "pve-ha-lrm did not become active on ${node} after reboot. Left in maintenance mode."
@@ -704,13 +830,13 @@ run_node() {
         if ! wait_for "$CEPH_TIMEOUT" 15 ceph_health_acceptable "$node" "$noout_pre"; then
             die "Ceph did not return to a healthy state after the reboot/noout handling. Inspect before continuing."
         fi
-        log "Ceph health OK."
+        success "Ceph health OK."
     fi
 
     log "Disabling HA node maintenance on ${node}..."
     node_ssh "$node" "ha-manager crm-command node-maintenance disable ${node}"
     check_quorum "$node"
-    log "Node ${node} completed."
+    success "Node ${node} completed."
 }
 
 log "Log file: ${LOG_FILE}"
@@ -740,4 +866,4 @@ for node in "${NODES[@]}"; do
     run_node "$node"
 done
 
-log "All nodes processed successfully."
+success "All nodes processed successfully."
